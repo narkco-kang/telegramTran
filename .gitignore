@@ -1,0 +1,16 @@
+# 敏感信息
+.env
+
+# 运行时数据
+groups.json
+offset.json
+email.json
+bot.log
+bot.pid
+bot.lock
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
