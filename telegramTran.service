@@ -1,0 +1,18 @@
+[Unit]
+Description=telegramTran Gmail->Telegram relay bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/telegramTran
+EnvironmentFile=/opt/telegramTran/.env
+ExecStart=/usr/bin/python3 /opt/telegramTran/bot.py
+Restart=always
+RestartSec=10
+# Logs go to the bot's own bot.log (it configures logging); keep journald off to avoid dupes
+# StandardOutput=null
+# StandardError=null
+
+[Install]
+WantedBy=multi-user.target

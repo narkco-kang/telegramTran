@@ -8,6 +8,10 @@ email.json
 bot.log
 bot.pid
 bot.lock
+bot.console.log
+bot.console.err
+bot_test.out
+bot_test.err
 
 # Python
 __pycache__/

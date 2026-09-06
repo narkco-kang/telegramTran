@@ -255,6 +255,14 @@ class GroupRelayBot:
             self.getupdates_backoff_max,
         )
 
+        # —— 反封锁 / 降低登录频率相关配置 ——
+        # 每次对 IMAP 服务器“连接+登录”都可能触发 Gmail/163/QQ 的多端登录风控或临时封锁。
+        # 因此默认让邮件线程尽量保持一条长连接复用（见 _monitor_email_loop），连续失败时
+        # 退避到底（上限 EMAIL_BACKOFF_MAX，默认 1 小时），而不是每 30 秒重登录刷屏。
+        # 注：Python 3.10 的 imaplib 无内建 IDLE，这里用“长连接复用 + NOOP 保活”实现同样的
+        # 降登录效果。此配置控制单条长连接的最大生命周期，超过后主动重建。
+        self.email_conn_max_lifetime = _get_int_env("EMAIL_CONN_MAX_LIFETIME", 3600)   # 单条长连接最大使用时长，超过后主动重建
+
         # 共享状态锁（getUpdates 线程与邮件线程都会访问 self.groups）
         self._lock = threading.Lock()
 
@@ -667,7 +675,13 @@ class GroupRelayBot:
         except OSError as exc:
             log.error("写入 %s 失败: %s", self.email_state_file, exc)
 
-    def _poll_email_once(self):
+    def _poll_email_once(self, conn=None, own_conn=False):
+        """拉取一次新邮件并转发。
+
+        conn：可传入一个已登录的 IMAP 连接以复用（长连接模式）；为 None 时新建。
+        own_conn：True 表示本方法是连接的创建者（退出时需要负责 logout/关闭）。
+        返回：成功返回 None（或非空表示需刷新游标）；失败抛异常交由外层退避。
+        """
         state = self._load_email_state()
         try:
             last_uid = int(state.get("last_uid", 0))
@@ -677,11 +691,12 @@ class GroupRelayBot:
             last_uid = 0
             log.warning("邮件游标文件 %s 中的 last_uid=%r 无效，已重置为 0。",
                         self.email_state_file, state.get("last_uid"))
-        conn = imaplib.IMAP4_SSL(
+        conn = conn or imaplib.IMAP4_SSL(
             self.email_imap_host, self.email_imap_port, timeout=self.email_imap_timeout
         )
-        try:
+        if not self._imap_logged_in(conn):
             conn.login(self.email_address, self.email_password)
+        try:
             typ, select_data = conn.select(self.email_mailbox, readonly=True)
             if typ != "OK":
                 # 订阅/选择邮箱失败（如 mailbox 不存在、权限不足或协议异常）。
@@ -723,10 +738,19 @@ class GroupRelayBot:
             if uids:
                 self._save_email_state(last_uid)
         finally:
-            try:
-                conn.logout()
-            except Exception:
-                pass
+            if own_conn:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
+    def _imap_logged_in(self, conn):
+        """判断一个 IMAP 连接是否仍处于已登录状态（用 NOOP 探活，不重登录）。"""
+        try:
+            typ, _ = conn.noop()
+            return typ == "OK"
+        except Exception:
+            return False
 
     def _humanize_duration(self, seconds):
         """把秒数格式化为易读的中文时长（用于日志提示）。"""
@@ -868,36 +892,86 @@ class GroupRelayBot:
         return wait
 
     def _monitor_email_loop(self):
-        """后台线程：周期性轮询邮件并转发到群组。
+        """后台线程：邮件转发（长连接复用 + NOOP 保活，降低登录频率、防封号）。
 
-        健壮性设计：
-          * 轮询失败不固定等 EMAIL_POLL_SECONDS 硬刷屏，而是按连续失败次数做指数退避，
-            逐次加倍等待（上限 EMAIL_BACKOFF_MAX，默认 1 小时），避免认证失败/断网时刷屏。
-          * 认证失败（如授权码错误）会在日志给出明确的中文排查提示。
-          * 一旦某轮成功，自动重置退避计数并提示“已恢复”，回到正常轮询间隔。
+        反封锁设计：
+          * 尽量维护一条 IMAP 长连接复用，而不是每轮 poll 都“连接+登录”。
+            Gmail/163/QQ 都把过高频率的“连接+登录”视为异常（多端登录风控/临时封锁）。
+          * 连接保持登录状态，无新邮件时用 NOOP 保活避免被服务器断开；登录频率从
+            “每几秒一次”降到“每条连接生命周期一次”，极大降低风控/封锁概率。
+          * 连接被服务器断开/降级时自动重建；认证/网络失败按连续失败次数指数退避
+            （上限 EMAIL_BACKOFF_MAX），避免每 30 秒刷屏报错。
+          * 连接使用超过 EMAIL_CONN_MAX_LIFETIME 后主动重建，避免长期驻留被服务器降级。
         """
-        log.info("邮件监控已启动（%s，每 %s 秒轮询，邮箱 %s，连接超时 %s 秒）。",
-                 self.email_address, self.email_poll_seconds, self.email_mailbox,
-                 self.email_imap_timeout)
+        log.info("邮件监控已启动（%s，每 %s 秒 poll，长连接复用，连接 %s:%s，超时 %s 秒）。",
+                 self.email_address, self.email_poll_seconds,
+                 self.email_imap_host, self.email_imap_port, self.email_imap_timeout)
+        conn = None
+        conn_born = 0.0
         consecutive_failures = 0
-        while True:
-            try:
-                self._poll_email_once()
-            except Exception as exc:
-                consecutive_failures += 1
-                wait = self._email_backoff_wait(consecutive_failures)
-                self._log_email_error(exc, consecutive_failures, wait)
-                time.sleep(wait)
-                continue
+        try:
+            while True:
+                try:
+                    # 连接不存在、已超寿命或未登录时，先建立/重建一条长连接
+                    conn_too_old = conn is not None and conn_born and \
+                        (time.time() - conn_born) > self.email_conn_max_lifetime
+                    if conn is None or conn_too_old or not self._imap_logged_in(conn):
+                        if conn is not None:
+                            try:
+                                conn.logout()
+                            except Exception:
+                                pass
+                        conn = imaplib.IMAP4_SSL(
+                            self.email_imap_host, self.email_imap_port,
+                            timeout=self.email_imap_timeout
+                        )
+                        conn.login(self.email_address, self.email_password)
+                        conn_born = time.time()
+                        log.info("IMAP 邮件连接已建立（%s，超时 %s 秒）。",
+                                 self.email_address, self.email_imap_timeout)
 
-            # 本轮成功：若之前一直失败，说明服务已恢复，重置退避并提示
-            if consecutive_failures:
-                log.info("邮件轮询已恢复正常（此前连续失败 %d 次，现恢复每 %s 秒轮询）。",
-                         consecutive_failures, self.email_poll_seconds)
-                consecutive_failures = 0
+                    # 已登录状态下 poll 一次（复用 conn，不重新登录）
+                    self._poll_email_once(conn=conn, own_conn=False)
 
-            # 正常轮询间隔：至少 1 秒，避免 EMAIL_POLL_SECONDS 被误配成 0 时忙等
-            time.sleep(max(1, self.email_poll_seconds))
+                    # 成功：若之前一直失败，说明服务已恢复，重置退避并提示
+                    if consecutive_failures:
+                        log.info("邮件轮询已恢复正常（此前连续失败 %d 次，现恢复每 %s 秒）。",
+                                 consecutive_failures, self.email_poll_seconds)
+                        consecutive_failures = 0
+
+                    # 决定本轮等待方式：NOOP 保活 + 间隔轮询（连接保持登录，不重登录）
+                    self._imap_wait(conn)
+                except Exception as exc:
+                    consecutive_failures += 1
+                    if conn is not None:
+                        try:
+                            conn.logout()
+                        except Exception:
+                            pass
+                        conn = None
+                    wait = self._email_backoff_wait(consecutive_failures)
+                    self._log_email_error(exc, consecutive_failures, wait)
+                    time.sleep(wait)
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
+    def _imap_wait(self, conn):
+        """在长连接上等待新邮件，尽量降低登录/轮询频率。
+
+        imaplib 在 Python 3.10 没有内建 idle()，因此这里采用“长连接复用 + NOOP 保活”
+        思路：连接保持登录状态（不每轮重登录），在无新邮件时用 NOOP 保活连接避免被
+        服务器断开，并按 EMAIL_POLL_SECONDS 间隔做一次轻量搜索。相比旧版“每轮新建
+        连接+登录”，登录频率从“每几秒一次”降到“每条连接生命周期一次”，极大降低
+        Gmail/163/QQ 的多端登录风控与临时封锁概率。
+        """
+        # 连接若已失效，抛出异常让外层重建（同时触发退避）。
+        if not self._imap_logged_in(conn):
+            raise imaplib.IMAP4.error("IMAP 连接已失效（NOOP 探活失败）")
+        time.sleep(max(1, self.email_poll_seconds))
 
     # ---------------- 事件处理 ---------------- #
     def handle_message(self, message):

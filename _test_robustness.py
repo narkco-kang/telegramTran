@@ -8,6 +8,10 @@ import time
 
 import bot  # 导入模块（运行模块级代码，不会执行 main()）
 
+# 强制 stdout/stderr 使用 UTF-8，避免 Windows 控制台(cp950/cp936)打印中文/emoji 时
+# UnicodeEncodeError 让自检脚本崩溃（与 _test_email.py 的做法保持一致）。
+bot._force_utf8_stdio()
+
 
 def test_get_int_env():
     # 非法/缺失回退默认，合法则取整
@@ -236,6 +240,8 @@ def test_monitor_email_backoff():
     b.email_imap_timeout = 30
     b.email_poll_seconds = 30
     b.email_backoff_max = 3600
+    b.email_password = "x"            # 长连接复用：登录需要（否则循环在 login 前就 AttributeError）
+    b.email_conn_max_lifetime = 3600  # 长连接生命周期上限（循环在重建分支读取）
 
     # 采集日志
     records = []
@@ -244,8 +250,20 @@ def test_monitor_email_backoff():
     lg = logging.getLogger("group-relay-bot")
     lg.addHandler(handler)
 
-    # 让每次轮询都抛认证失败
-    def always_auth_fail():
+    # 不真正连外网：替换 IMAP4_SSL 为假连接（login/noop/logout 都成功、无网络开销），
+    # 让循环能走到 _poll_email_once 这一步，从而只验证“轮询失败→退避→中文提示”。
+    class _FakeConn:
+        def noop(self):
+            return ("OK", None)
+        def login(self, user, pw):
+            return ("OK", None)
+        def logout(self):
+            return ("OK", None)
+    orig_ssl = bot.imaplib.IMAP4_SSL
+    bot.imaplib.IMAP4_SSL = lambda *a, **k: _FakeConn()
+
+    # 让每次轮询都抛认证失败（新循环以 conn/own_conn 关键字调用 _poll_email_once）
+    def always_auth_fail(conn=None, own_conn=False):
         raise _imap.IMAP4.error(b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)")
     b._poll_email_once = always_auth_fail
 
@@ -267,6 +285,7 @@ def test_monitor_email_backoff():
         pass
     finally:
         bot.time.sleep = orig_sleep
+        bot.imaplib.IMAP4_SSL = orig_ssl
         lg.removeHandler(handler)
 
     # 退避序列应为 30, 60, 120, 240, 480（第5次失败后那次 sleep）
